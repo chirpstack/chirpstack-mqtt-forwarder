@@ -10,7 +10,7 @@ use rumqttc::Transport;
 use rumqttc::tokio_rustls::rustls;
 use rumqttc::{
     AsyncClient, Broker, ConnectReturnCode, Event, Incoming, LastWill, MqttOptions, Publish,
-    PublishOptions, QoS, SubscribeReasonCode,
+    PublishOptions, QoS, SessionMode, SubscribeReasonCode,
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::{Mutex, OnceCell, broadcast, mpsc};
@@ -131,7 +131,16 @@ pub async fn run(conf: &Configuration, mut terminate_rx: broadcast::Receiver<()>
     };
 
     mqtt_opts.set_last_will(lwt_msg);
-    mqtt_opts.set_clean_start(conf.mqtt.clean_session);
+    if conf.mqtt.clean_session {
+        mqtt_opts.set_session_mode(SessionMode::Clean);
+    } else {
+        // With MQTT v5, clean_start=false alone does not persist the session: the session
+        // expiry interval must also be set (it defaults to 0). A new process has no session
+        // state to resume, so the first connection starts a new (persistent) session. Once
+        // connected, clean_start is disabled so that reconnects resume it.
+        mqtt_opts.set_session_mode(SessionMode::Persistent);
+        mqtt_opts.set_clean_start(true);
+    }
     mqtt_opts.set_keep_alive(conf.mqtt.keep_alive_interval.as_secs() as u16);
     if !conf.mqtt.username.is_empty() || !conf.mqtt.password.is_empty() {
         mqtt_opts.set_credentials(&conf.mqtt.username, conf.mqtt.password.clone());
@@ -249,6 +258,8 @@ pub async fn run(conf: &Configuration, mut terminate_rx: broadcast::Receiver<()>
         let on_mqtt_connection_error = conf.callbacks.on_mqtt_connection_error.clone();
         let reconnect_interval = conf.mqtt.reconnect_interval;
 
+        let clean_session = conf.mqtt.clean_session;
+
         async move {
             info!("Starting MQTT event loop");
 
@@ -269,6 +280,10 @@ pub async fn run(conf: &Configuration, mut terminate_rx: broadcast::Receiver<()>
                             }
                             Event::Incoming(Incoming::ConnAck(v)) => {
                                 if v.code == ConnectReturnCode::Success {
+                                    if !clean_session {
+                                        eventloop.options.set_clean_start(false);
+                                    }
+
                                     commands::exec_callback(&on_mqtt_connected).await;
 
                                     if let Err(e) = subscribe_tx.try_send(()) {
@@ -331,6 +346,44 @@ pub async fn run(conf: &Configuration, mut terminate_rx: broadcast::Receiver<()>
 }
 
 pub async fn send_uplink_frame(pl: &gw::UplinkFrame) -> Result<()> {
+    let msg = uplink_message(pl)?;
+
+    PUB_CHANNEL_TX
+        .get()
+        .ok_or_else(|| anyhow!("PUB_CHANNEL_TX is None"))?
+        .try_send(msg)?;
+
+    Ok(())
+}
+
+// Queue all the uplink frames, or none of them when the publish channel can't take them all, so
+// that a packet-forwarder retrying the unacknowledged frames doesn't get the queued ones published twice.
+pub async fn send_uplink_frames(pls: &[&gw::UplinkFrame]) -> Result<()> {
+    let tx = PUB_CHANNEL_TX
+        .get()
+        .ok_or_else(|| anyhow!("PUB_CHANNEL_TX is None"))?;
+
+    // More frames than the channel can hold can never be reserved at once.
+    if pls.len() > tx.max_capacity() {
+        for pl in pls {
+            send_uplink_frame(pl).await?;
+        }
+        return Ok(());
+    }
+
+    let msgs = pls
+        .iter()
+        .map(|pl| uplink_message(pl))
+        .collect::<Result<Vec<_>>>()?;
+    let permits = tx.try_reserve_many(msgs.len())?;
+    for (msg, permit) in msgs.into_iter().zip(permits) {
+        permit.send(msg);
+    }
+
+    Ok(())
+}
+
+fn uplink_message(pl: &gw::UplinkFrame) -> Result<MqttMessage> {
     let b = match JSON.load(Ordering::Relaxed) {
         true => serde_json::to_vec(&pl)?,
         false => pl.encode_to_vec(),
@@ -341,15 +394,10 @@ pub async fn send_uplink_frame(pl: &gw::UplinkFrame) -> Result<()> {
         pl.rx_info.as_ref().map(|v| v.uplink_id).unwrap_or_default(),
     );
 
-    PUB_CHANNEL_TX
-        .get()
-        .ok_or_else(|| anyhow!("PUB_CHANNEL_TX is None"))?
-        .try_send(MqttMessage {
-            typ: "up".into(),
-            bytes: b,
-        })?;
-
-    Ok(())
+    Ok(MqttMessage {
+        typ: "up".into(),
+        bytes: b,
+    })
 }
 
 pub async fn send_gateway_stats(pl: &gw::GatewayStats) -> Result<()> {
