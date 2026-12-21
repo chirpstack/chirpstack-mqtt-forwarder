@@ -171,6 +171,10 @@ pub async fn run(conf: &Configuration, mut terminate_rx: broadcast::Receiver<()>
         });
     }
 
+    // Without an upper limit, the client sizes its outgoing in-flight table for 65535 publishes (~16 MB on
+    // 64-bit, ~10 MB on 32-bit) and keeps the allocation after CONNACK. Mosquitto announces a Receive Maximum of 20.
+    mqtt_opts.set_outgoing_inflight_upper_limit(20);
+
     let (client, mut eventloop) = AsyncClient::builder(mqtt_opts).capacity(100).build();
     let mut set = JoinSet::new();
 
